@@ -29,7 +29,7 @@ The ~64 GB checkpoint is **not** baked into the image; it is bind-mounted read-o
 - **AMD GPU driver** present: `/dev/kfd` and `/dev/dri/renderD128` exist
 - Current user in the **`render`** (and ideally `video`) group — check with `id -nG`
 - **~70 GB free disk**: ~64 GB weights + image + caches
-- **96–128 GB unified RAM** — NemoChonk's memory class (4.41 bpw pack, per the Crucible README)
+- **128 GB unified RAM** for the default config (packed weights + 4 streams × 1M context — shared dynamic KV pool, ~68 GiB admission). `CTX=262144` fits 96 GB boxes
 - `curl`, `python3`, and `hf` (from `pip install huggingface_hub[cli]` or `uv tool install huggingface-hub`) or the `huggingface_hub` Python package on the host for the first-model download
 - **Kernel params (128 GB boxes, recommended by Crucible's QUICKSTART):** `amdgpu.gttsize=126976 ttm.pages_limit=32505856` on the kernel command line; check with `tr ' ' '\n' < /proc/cmdline | grep -E 'gttsize|pages_limit'`
 
@@ -78,8 +78,9 @@ Copy `.env.sample` to `.env` and edit. Precedence (highest first): **exported sh
 | `CACHE_DIR`        | `./.cache`                                   | Conversation states (`--state-dir`) + crucible caches                |
 | `LOG_FILE`         | `./.mistral5.log`                            | Engine output log                                                    |
 | `READY_TIMEOUT`    | `3600`                                       | Seconds to wait for the health endpoint                              |
-| `CTX`              | `262144`                                     | Context window in tokens; >262144 = YaRN, conversation cache stays in memory |
+| `CTX`              | `1048576`                                    | Context window per slot; NemoChonk's native window is 1M (noPE model — no YaRN) |
 | `STREAMS`          | `4`                                          | Concurrent streams, 1..8 (crucible's own default is 1)               |
+| `EXACT`            | `off`                                        | `on` = `CRUCIBLE_EXACT=1`: original MXFP8+BF16 weights — bit-exact verification mode, measured ~88 tok/s prefill at 8K (~25× slower, not for serving); `off` = packed Q4/Q5/Q6 path (4.41 bpw), the production default |
 | `VISION`           | `on`                                         | `off` = `--no-vision` (saves 3.63 GiB, no image input)               |
 | `DEFAULT_THINKING` | `on`                                         | `on` passes `--default-thinking on`                                  |
 | `LOOKUP`           | *(engine default)*                           | n-gram prompt lookup depth; `7` = measured copy-task speed           |
@@ -101,7 +102,7 @@ Runtime wiring:
 
 - **Open bind.** Crucible normally refuses `--host 0.0.0.0` without an API key. The image sets `CRUCIBLE_CONTAINER_OPEN_BIND=1`, which makes the keyless public bind legal **only inside a container** — the server checks that `/.dockerenv` (Docker) or `/run/.containerenv` (Podman) exists. Podman creates that file, so the container starts keyless; on a plain host the same command exits with code 2.
 - **Checkpoint.** `crucible serve /models` takes the checkpoint dir as first positional arg and auto-detects the family from `params.json` (the completeness marker `start.sh` checks, alongside `consolidated.safetensors.index.json`). The `-prime` variant is advertised automatically.
-- **Cache.** `/cache` holds `--state-dir` conversation states (disk conversation cache; dropped above `CTX=262144`, where YaRN kicks in) and `XDG_CACHE_HOME` (weights-digest cache). Both survive container recreation.
+- **Cache.** `/cache` holds `--state-dir` conversation states (disk conversation cache — active at any `--ctx` because NemoChonk's 1M window is native, not YaRN) and `XDG_CACHE_HOME` (weights-digest cache). Both survive container recreation.
 - **Readiness.** `GET /health` returns 200 `{"status":"ok",...}` only after the engine is ready; `start.sh` polls it.
 - **Stop.** The server saves conversation states on SIGTERM (up to ~2 min), so `stop.sh` uses `podman stop -t 130`.
 
@@ -170,8 +171,11 @@ Method: a unique UUID salt at the start of every prompt so the prefix/conversati
 
 These are served-engine numbers (thermal state and text-dependent acceptance vary a few percent between runs). They line up with the published v0.53.0 figures above — prefill within ~12–23 % of the 2,529 tok/s 16K reference, decode 85–114 tok/s against the 97.5 tok/s C=1 greedy reference — without changing the pack, engine, or settings.
 
+Measured on the packed path at `--ctx 262144 --streams 4`; the deployment now defaults to `--ctx 1048576 --streams 4` (NemoChonk's native 1M window per slot, shared dynamic KV pool). A spot-check after the switch reproduced the 8K row (prefill 2,183, decode 90.2 tok/s), and a 350,317-token passkey retrieval at the new default prefilled at 1,803 tok/s and answered correctly — the 1M window is live, not just advertised. `EXACT=on` (original MXFP8+BF16 weights) is available but is a bit-exact verification mode: measured 88 tok/s prefill at 8K (~25× slower), not a serving configuration.
+
 ## Notes
 
+- **1M context is native, not extrapolated.** NemoChonk is a noPE hybrid (GDP mixers + sparse MQA) with `max_position_embeddings: 1048576` — no YaRN, so `--state-dir` stays active at the full window and four concurrent 1M slots share one dynamic paged KV pool (~68 GiB admission on 128 GB).
 - Nemochonk sidecars (abliterated mode, `full-k54` trunk, DFlash2 drafters) are out of scope for this recipe — see Crucible's [`docs/models/nemochonk.md`](https://github.com/jaedync/crucible-strix-halo/blob/main/docs/models/nemochonk.md) for the full option list.
 - **Docker instead of Podman** — the same `Containerfile` works under Docker with `--device /dev/kfd --device /dev/dri --group-add video,render --ipc host --ulimit memlock=-1:-1`; the open-bind rule works there too (`/.dockerenv`).
 

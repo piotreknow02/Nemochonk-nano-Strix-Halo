@@ -35,8 +35,9 @@ LOG_FILE="${LOG_FILE:-${SCRIPT_DIR}/.mistral5.log}"
 READY_TIMEOUT="${READY_TIMEOUT:-3600}"     # seconds; 64 GB load takes minutes
 
 # Crucible server options.
-CTX="${CTX:-262144}"                       # tokens; >262144 switches to YaRN and drops --state-dir
+CTX="${CTX:-1048576}"                      # tokens; NemoChonk's native window is 1,048,576 (noPE model, no YaRN). Engine default without --ctx: 1,048,576 / streams.
 STREAMS="${STREAMS:-4}"                    # concurrent streams, 1..8 (crucible default is 1)
+EXACT="${EXACT:-off}"                      # on = CRUCIBLE_EXACT=1: original MXFP8+BF16 weights (bit-exact verification mode; measured 88 tok/s prefill at 8K on gfx1151 — ~25x slower, not a serving mode). off = Crucible's packed Q4/Q5/Q6 path (4.41 bpw), the production default.
 VISION="${VISION:-on}"                     # off = --no-vision, saves 3.63 GiB when image input unused
 DEFAULT_THINKING="${DEFAULT_THINKING:-on}" # on|off; the host service default is on
 LOOKUP="${LOOKUP:-}"                       # empty = engine default; 7 = measured copy-task n-gram lookup
@@ -170,16 +171,16 @@ echo "Model: ${MODEL_DIR} -> /models (ro)   Cache: ${CACHE_DIR} -> /cache"
 # :z relabels binds for SELinux. CRUCIBLE_CONTAINER_OPEN_BIND (set in the image)
 # is what makes --host 0.0.0.0 legal with no key inside the container.
 SERVE_ARGS=(/models --host 0.0.0.0 --port 8790 --ctx "${CTX}" --streams "${STREAMS}")
-# --state-dir is refused above 262144 tokens (YaRN territory): conversation
-# cache stays in memory there.
-if (( CTX <= 262144 )); then
-  SERVE_ARGS+=(--state-dir /cache/states)
-fi
+# NemoChonk serves its native 1M window without YaRN, so the disk conversation
+# cache (--state-dir) stays active at any --ctx. (The >262144 refusal is a
+# YaRN-model rule in crucible setup/doctor, not a NemoChonk limit.)
+SERVE_ARGS+=(--state-dir /cache/states)
 if [[ "${DEFAULT_THINKING}" == on ]]; then SERVE_ARGS+=(--default-thinking on); fi
 if [[ "${VISION}" == off ]]; then SERVE_ARGS+=(--no-vision); fi
 if [[ -n "${LOOKUP}" ]]; then SERVE_ARGS+=(--lookup "${LOOKUP}"); fi
 RUN_ARGS=()
 ENV_ARGS=(-e XDG_CACHE_HOME=/cache)   # weights-digest cache lands in ${CACHE_DIR}
+if [[ "${EXACT}" == on ]]; then ENV_ARGS+=(-e CRUCIBLE_EXACT=1); fi
 if [[ -n "${ALLOWED_HOSTS}" ]]; then ENV_ARGS+=(-e "CRUCIBLE_ALLOWED_HOSTS=${ALLOWED_HOSTS}"); fi
 if [[ -n "${API_KEY_FILE}" ]]; then
   # Server enforces: regular file, owned by the running user (rootless podman
@@ -251,7 +252,7 @@ until curl -fsS "${READY_URL}" >/dev/null 2>&1; do
   sleep 5
 done
 
-echo "Mistral 5 Nano (NemoChonk) is ready (ctx: ${CTX}, streams: ${STREAMS}, vision: ${VISION})"
+echo "Mistral 5 Nano (NemoChonk) is ready (ctx: ${CTX}, streams: ${STREAMS}, vision: ${VISION}, exact: ${EXACT})"
 echo "OpenAI base URL: http://127.0.0.1:${PORT}/v1"
 echo "Model ids: nemochonk-nano-95b-a7b-preview (aliases: nemochonk, crucible) + -prime variant"
 [[ -z "${API_KEY_FILE}" ]] && echo "Auth: off (container open bind). Set API_KEY_FILE in .env to require Bearer keys."
