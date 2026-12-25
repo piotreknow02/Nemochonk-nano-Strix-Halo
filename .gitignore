@@ -1,0 +1,9 @@
+# Local config (copy from .env.sample)
+.env
+
+# 64 GB checkpoint + caches — never commit
+models/
+.cache/
+
+# Runtime log
+.mistral5.log
